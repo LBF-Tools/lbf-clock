@@ -26,11 +26,15 @@ fn main() {
     lbf_i18n::init(FTL, common.language.as_deref());
     lbf_core::crash::install(TOOL, &paths);
     let instance = single_instance::SingleInstance::acquire(TOOL.id);
+    let background = args.iter().any(|a| a == "--background");
     if !instance.is_primary() {
-        single_instance::forward_to_primary(WINDOW_CLASS, &["--show".to_string()]);
+        // Started with Windows while it already runs: nothing to show.
+        if !background {
+            single_instance::forward_to_primary(WINDOW_CLASS, &["--show".to_string()]);
+        }
         return;
     }
     let _com = lbf_win::com::ComGuard::sta();
     lbf_ui::init(common.theme);
-    gui::run(paths, common, args.iter().any(|a| a == "--background"));
+    gui::run(paths, background);
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Tray icon (today's day number) + flyout with clock, three calendars and a month grid.
 
-use crate::timers::{self, Alarm, Countdown, Stopwatch};
+use crate::timers::{self, Alarm, Countdown, SavedTimer, Stopwatch};
 use crate::{TOOL, WINDOW_CLASS};
 use lbf_calendar::{self as cal, Calendar, Date, Lang};
 use lbf_core::{AppPaths, CommonSettings, settings as cfg};
@@ -16,9 +16,10 @@ use lbf_ui::window::{self, WindowSpec};
 use lbf_ui::{Ctl, EditOpts, Flow, Handler, ListView, Win};
 use lbf_win::registry::{HKEY_CURRENT_USER, RegKey};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const ID_TIME: u16 = 100;
@@ -57,7 +58,8 @@ const TIMER_TICK: usize = 3;
 const MSG_TRAY: u32 = lbf_ui::WM_TOOL + 1;
 const MSG_INIT: u32 = lbf_ui::WM_TOOL + 2;
 const TIMER_SECOND: usize = 1;
-const TIMER_MINUTE: usize = 2;
+/// Runs out at the next alarm or midnight.
+const TIMER_EVENT: usize = 2;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "LBF Clock";
 
@@ -87,6 +89,8 @@ struct Settings {
     primary: Primary,
     alarms: Vec<Alarm>,
     last_timer: String,
+    /// A countdown that has not ended.
+    timer: Option<SavedTimer>,
 }
 
 struct Ui {
@@ -159,7 +163,6 @@ enum View {
 
 struct App {
     paths: AppPaths,
-    common: CommonSettings,
     settings: Settings,
     ui: Option<Ui>,
     tray: Option<TrayIcon>,
@@ -176,14 +179,21 @@ struct App {
     tab: View,
     countdown: Countdown,
     stopwatch: Stopwatch,
+    /// Local minute (see `timers::due`) up to which alarms have been looked at.
+    checked: i64,
+    /// When the focus went elsewhere and closed the flyout.
+    hidden_at: Option<Instant>,
+    /// "Copied" is shown on the button since then.
+    copied_at: Option<Instant>,
 }
 
-pub fn run(paths: AppPaths, common: CommonSettings, background: bool) {
+pub fn run(paths: AppPaths, background: bool) {
     let settings: Settings = cfg::load(&paths.settings_file());
-    let today = cal::today_jdn();
+    let now = local_now();
+    let today = now.jdn;
+    let countdown = settings.timer.as_ref().map(|t| Countdown::restore(t, timers::ticks(), timers::unix_ms())).unwrap_or_default();
     let app = App {
         paths,
-        common,
         settings,
         ui: None,
         tray: None,
@@ -196,8 +206,12 @@ pub fn run(paths: AppPaths, common: CommonSettings, background: bool) {
         exiting: false,
         show_on_start: !background,
         tab: View::Calendar,
-        countdown: Countdown::default(),
+        countdown,
         stopwatch: Stopwatch::default(),
+        // An alarm of this very minute still rings.
+        checked: now.minute() - 1,
+        hidden_at: None,
+        copied_at: None,
     };
     let spec = WindowSpec {
         class: WINDOW_CLASS.into(),
@@ -219,10 +233,23 @@ fn lang() -> Lang {
     if lbf_i18n::lang() == "fa" { Lang::Fa } else { Lang::En }
 }
 
-fn local_time() -> (u16, u16, u16) {
+/// Date and time of the clock here, read at one moment.
+struct Now {
+    jdn: i64,
+    ms: i64,
+}
+
+impl Now {
+    fn minute(&self) -> i64 {
+        self.jdn * timers::DAY + self.ms / 60_000
+    }
+}
+
+fn local_now() -> Now {
     // SAFETY: plain query.
-    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    (st.wHour, st.wMinute, st.wSecond)
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let jdn = cal::gregorian_to_jdn(Date::new(t.wYear as i64, t.wMonth as u32, t.wDay as u32));
+    Now { jdn, ms: ((t.wHour as i64 * 60 + t.wMinute as i64) * 60 + t.wSecond as i64) * 1000 + t.wMilliseconds as i64 }
 }
 
 /// "سه‌شنبه ۱ دی ۱۴۰۵" / "Tuesday, 22 December 2026".
@@ -234,6 +261,30 @@ fn format_date(c: Calendar, jdn: i64) -> String {
         Lang::Fa => format!("{wd} {} {m} {}", num(d.day), num(d.year)),
         Lang::En => format!("{wd}, {} {m} {}", d.day, d.year),
     }
+}
+
+/// Days shown in red. Besides the fixed holidays of `lbf-calendar`, the 30th of Esfand, which only leap years have, is one.
+fn is_red(primary: Calendar, jdn: i64) -> bool {
+    if primary == Calendar::Gregorian {
+        return false;
+    }
+    let d = cal::jdn_to_jalali(jdn);
+    cal::weekday(jdn) == 5 || (d.month, d.day) == (12, 30) || cal::IRAN_FIXED_HOLIDAYS.contains(&(d.month, d.day))
+}
+
+/// The month `delta` months later, if the conversions still hold there (Solar Hijri 1178 to 3177).
+fn step(p: Calendar, view: (i64, u32), delta: i32) -> Option<(i64, u32)> {
+    let n = view.0 * 12 + view.1 as i64 - 1 + delta as i64;
+    let v = (n.div_euclid(12), n.rem_euclid(12) as u32 + 1);
+    let first = cal::to_jdn(p, Date::new(v.0, v.1, 1));
+    (cal::jalali_to_jdn(Date::new(1178, 1, 1))..cal::jalali_to_jdn(Date::new(3177, 1, 1))).contains(&first).then_some(v)
+}
+
+/// Changes the settings all LBF tools share. They are read again first: LBF Hub or another tool may have changed them.
+fn change_common(file: &std::path::Path, change: impl FnOnce(&mut CommonSettings)) -> std::io::Result<()> {
+    let mut c: CommonSettings = cfg::load(file);
+    change(&mut c);
+    cfg::save(file, &c)
 }
 
 impl App {
@@ -257,9 +308,44 @@ impl App {
     }
 
     fn reset_view(&mut self) {
-        let d = cal::from_jdn(self.primary(), self.today);
+        self.go_to(self.today);
+    }
+
+    /// Selects a day and shows its month.
+    fn go_to(&mut self, jdn: i64) {
+        let d = cal::from_jdn(self.primary(), jdn);
         self.view = (d.year, d.month);
-        self.selected = self.today;
+        self.selected = jdn;
+    }
+
+    /// Saves the settings; if that fails, an alarm would be gone after a restart, so say it at `at`.
+    fn save(&self, at: &Ctl) {
+        if let Err(e) = cfg::save(&self.paths.settings_file(), &self.settings) {
+            at.set_text(&tr_args("not-saved", &[("error", Arg::from(e.to_string()))]));
+            at.set_color(Some(TextColor::Bad));
+        }
+    }
+
+    /// Heading of a part of the timers view, or what is wrong with the text below it.
+    fn head(&self, c: &Ctl, key: &str, bad: bool) {
+        c.set_text(&tr(key));
+        c.set_color(bad.then_some(TextColor::Bad));
+    }
+
+    /// Keeps the countdown for the next start.
+    fn keep_timer(&mut self) {
+        self.settings.timer = self.countdown.save(timers::ticks(), timers::unix_ms());
+        self.save(&self.ui().t.h_timer);
+    }
+
+    /// The dates, or the time left.
+    fn tip(&self) -> String {
+        if self.countdown.running() {
+            return format!("⏱ {}", num(timers::fmt_left(self.countdown.remaining(timers::ticks()))));
+        }
+        let p = self.primary();
+        let rest: Vec<String> = CALENDARS.iter().filter(|c| **c != p).map(|c| format_date(*c, self.today)).collect();
+        format!("{}\n{}", format_date(p, self.today), rest.join("\n"))
     }
 
     fn update_tray(&mut self, w: Win) {
@@ -268,11 +354,7 @@ impl App {
         let size = w.s(32).max(16);
         let pal = lbf_ui::theme::palette();
         let new_icon = tray::text_icon(&num(d.day), size, pal.accent.0, 0x00FF_FFFF);
-        let tip = format!(
-            "{}\n{}",
-            format_date(p, self.today),
-            CALENDARS.iter().filter(|c| **c != p).map(|c| format_date(*c, self.today)).collect::<Vec<_>>().join("\n")
-        );
+        let tip = self.tip();
         match &self.tray {
             Some(t) => t.update(Some(new_icon), Some(&tip)),
             None => self.tray = Some(TrayIcon::add(w.hwnd, 1, MSG_TRAY, new_icon, &tip)),
@@ -288,7 +370,8 @@ impl App {
 
     fn update_labels(&self) {
         let Some(ui) = &self.ui else { return };
-        let (h, m, s) = local_time();
+        let s = local_now().ms / 1000;
+        let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
         ui.time.set_text(&num(format!("{h:02}:{m:02}:{s:02}")));
         let p = self.primary();
         let order: Vec<Calendar> = std::iter::once(p).chain(CALENDARS.iter().copied().filter(|c| *c != p)).collect();
@@ -301,23 +384,26 @@ impl App {
         }
         let title = format!("{} {}", cal::month_name(p, self.view.1, lang()), num(self.view.0));
         ui.title.set_text(&title);
+        ui.note.set_text(&if p == Calendar::Gregorian { String::new() } else { tr("holiday-note") });
         for (i, c) in ui.cals.iter().enumerate() {
             c.set_checked(CALENDARS[i] == p);
         }
     }
 
     fn show(&mut self, w: Win) {
-        self.today = cal::today_jdn();
+        self.check_clock(w);
         self.reset_view();
+        self.show_copied(None);
         let (cx, cy) = window::cursor_pos();
         let area = window::work_area_at(cx, cy);
-        let (fw, fh) = (w.s(380), w.s(600));
+        // Small screens with large scaling: the top has to stay on the screen.
+        let (fw, fh) = (w.s(380), w.s(600).min(area.h - w.s(24)));
         let x = if lbf_i18n::is_rtl() { area.x + w.s(12) } else { area.right() - fw - w.s(12) };
         w.set_bounds(Rect::new(x, area.bottom() - fh - w.s(12), fw, fh));
         self.update_labels();
         w.set_visible(true);
         w.activate();
-        w.set_timer(TIMER_SECOND, 1000);
+        self.next_second(w);
         self.update_timer_labels();
         self.sync_tick(w);
         w.invalidate();
@@ -326,19 +412,28 @@ impl App {
     fn hide(&self, w: Win) {
         w.kill_timer(TIMER_SECOND);
         w.set_visible(false);
+        self.sync_tick(w);
+    }
+
+    /// Wakes up when the shown second changes.
+    fn next_second(&self, w: Win) {
+        w.set_timer(TIMER_SECOND, 1005 - (local_now().ms % 1000) as u32);
+    }
+
+    /// The text of the copy button: what came of copying, for a moment, or its name.
+    fn show_copied(&mut self, done: Option<bool>) {
+        self.copied_at = done.map(|_| Instant::now());
+        self.ui().copy.set_text(&tr(match done {
+            None => "copy-date",
+            Some(true) => "copied",
+            Some(false) => "not-copied",
+        }));
     }
 
     fn step_month(&mut self, delta: i32) {
-        let (mut y, mut m) = (self.view.0, self.view.1 as i32 + delta);
-        while m < 1 {
-            m += 12;
-            y -= 1;
+        if let Some(v) = step(self.primary(), self.view, delta) {
+            self.view = v;
         }
-        while m > 12 {
-            m -= 12;
-            y += 1;
-        }
-        self.view = (y, m as u32);
     }
 
     /// Grid cells: (jdn, row, col) for the shown month.
@@ -349,17 +444,6 @@ impl App {
         let fw = cal::first_weekday(p);
         let offset = ((cal::weekday(first) + 7 - fw) % 7) as i64;
         (0..len).map(|i| (first + i, ((offset + i) / 7) as i32, ((offset + i) % 7) as i32)).collect()
-    }
-
-    fn is_red(&self, jdn: i64) -> bool {
-        if cal::weekday(jdn) == 5 && self.primary() != Calendar::Gregorian {
-            return true;
-        }
-        if self.primary() == Calendar::Jalali {
-            let d = cal::jdn_to_jalali(jdn);
-            return cal::IRAN_FIXED_HOLIDAYS.contains(&(d.month, d.day));
-        }
-        false
     }
 
     fn paint_grid(&self, w: Win, dc: HDC) {
@@ -404,7 +488,7 @@ impl App {
                 let d = cal::from_jdn(p, jdn);
                 let color = if is_today {
                     COLORREF(0x00FF_FFFF)
-                } else if self.is_red(jdn) {
+                } else if is_red(p, jdn) {
                     pal.bad
                 } else {
                     pal.fg
@@ -465,28 +549,59 @@ impl App {
         }
     }
 
+    fn alarms_changed(&mut self, w: Win) {
+        self.save(&self.ui().t.h_al);
+        self.fill_alarms();
+        self.arm(w);
+    }
+
     fn update_timer_labels(&self) {
         let Some(ui) = &self.ui else { return };
         let t = &ui.t;
-        t.left.set_text(&num(timers::fmt_hms(self.countdown.remaining(), false)));
+        let now = timers::ticks();
+        t.left.set_text(&num(timers::fmt_left(self.countdown.remaining(now))));
         t.start.set_text(&tr(if self.countdown.running() { "pause" } else { "start" }));
-        t.sw.set_text(&num(timers::fmt_hms(self.stopwatch.elapsed(), true)));
+        t.sw.set_text(&num(timers::fmt_hms(self.stopwatch.elapsed(now), true)));
         t.sw_start.set_text(&tr(if self.stopwatch.running() { "stop" } else { "start" }));
         let laps: Vec<String> =
             self.stopwatch.laps.iter().enumerate().rev().take(3).map(|(i, d)| num(format!("{}: {}", i + 1, timers::fmt_hms(*d, true)))).collect();
         t.laps.set_text(&laps.join("   "));
     }
 
-    /// Ticks only while a countdown or stopwatch runs (10/s visible, 1/s hidden).
+    /// Ticks only while a countdown runs (once per second, and when it ends) or the timers are seen changing (10/s).
     fn sync_tick(&self, w: Win) {
-        if self.countdown.running() || self.stopwatch.running() {
-            w.set_timer(TIMER_TICK, if w.is_visible() && self.tab == View::Timers { 100 } else { 1000 });
-        } else {
-            w.kill_timer(TIMER_TICK);
+        let left = self.countdown.running().then(|| self.countdown.remaining(timers::ticks()).as_millis() as u32);
+        let seen = w.is_visible() && self.tab == View::Timers && (left.is_some() || self.stopwatch.running());
+        match (seen, left) {
+            (true, l) => w.set_timer(TIMER_TICK, l.unwrap_or(100).clamp(10, 100)),
+            (_, Some(l)) => w.set_timer(TIMER_TICK, l.clamp(10, 1000)),
+            _ => w.kill_timer(TIMER_TICK),
         }
     }
 
+    /// After a change of the countdown or stopwatch by the user.
+    fn timers_changed(&mut self, w: Win) {
+        self.keep_timer();
+        self.update_timer_labels();
+        self.sync_tick(w);
+        if let Some(t) = &self.tray {
+            t.update(None, Some(&self.tip()));
+        }
+    }
+
+    fn start_countdown(&mut self, d: Duration) {
+        self.countdown.set(d);
+        self.countdown.start(timers::ticks());
+    }
+
     fn ring(&self, title: &str, text: &str) {
+        // To try it out without disturbing anybody.
+        #[cfg(debug_assertions)]
+        if let Some(f) = std::env::var_os("LBF_CLOCK_RING_LOG") {
+            let old = std::fs::read_to_string(&f).unwrap_or_default();
+            let _ = std::fs::write(&f, format!("{old}{title}: {}\r\n", text.replace('\n', " | ")));
+            return;
+        }
         if let Some(t) = &self.tray {
             t.notify(title, text);
         }
@@ -496,21 +611,45 @@ impl App {
         }
     }
 
-    fn check_alarms(&mut self) {
-        let (h, m, _) = local_time();
-        let today = cal::today_jdn();
-        let mut rang = Vec::new();
-        for a in &mut self.settings.alarms {
-            if a.enabled && a.last != today && (a.hour as u16, a.minute as u16) == (h, m) {
-                a.last = today;
-                rang.push(if a.label.is_empty() { num(format!("{:02}:{:02}", a.hour, a.minute)) } else { a.label.clone() });
-            }
+    /// Rings the alarms whose time has come, follows the date and sets the timer for the next event. Called then, and when
+    /// Windows wakes up or its clock is changed.
+    fn check_clock(&mut self, w: Win) {
+        // Not before there is an icon to notify from.
+        if self.tray.is_none() {
+            return;
         }
+        let now = local_now();
+        let rang = timers::due(&mut self.settings.alarms, self.checked, now.minute());
+        self.checked = now.minute();
         if !rang.is_empty() {
-            let _ = cfg::save(&self.paths.settings_file(), &self.settings);
-            for r in rang {
-                self.ring(&tr("alarm"), &r);
+            self.save(&self.ui().t.h_al);
+            // All in one notification: a second one would replace the first.
+            let text: Vec<String> = rang.iter().map(|a| num(format!("{:02}:{:02}", a.hour, a.minute)) + "  " + &a.label).collect();
+            self.ring(&tr("alarm"), &text.join("\n"));
+        }
+        if now.jdn != self.today {
+            let old = std::mem::replace(&mut self.today, now.jdn);
+            if self.selected == old {
+                self.reset_view();
             }
+            self.update_tray(w);
+            self.update_labels();
+            w.invalidate();
+        }
+        self.arm(w);
+    }
+
+    /// Nothing runs until the next alarm or midnight, except that an hour is the longest wait: a last resort if Windows does
+    /// not tell about a changed clock.
+    fn arm(&self, w: Win) {
+        w.set_timer(TIMER_EVENT, timers::next_event(&self.settings.alarms, local_now().ms).clamp(10, 3_600_000) as u32);
+    }
+
+    /// Tells about a countdown that has ended.
+    fn check_countdown(&mut self, w: Win) {
+        if self.countdown.finished(timers::ticks()) {
+            self.ring(&tr("timer-done"), &num(timers::fmt_hms(self.countdown.total, false)));
+            self.timers_changed(w);
         }
     }
 
@@ -518,20 +657,14 @@ impl App {
         lbf_win::registry::read_string(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE).is_some()
     }
 
-    fn set_autostart(on: bool) {
-        if let Ok(k) = RegKey::create(HKEY_CURRENT_USER, RUN_KEY) {
-            if on {
-                let exe = lbf_win::process::current_exe().display().to_string();
-                let _ = k.set_string(RUN_VALUE, &format!("\"{exe}\" --background"));
-            } else {
-                let _ = k.delete_value(RUN_VALUE);
-            }
-        }
+    fn set_autostart(on: bool) -> windows::core::Result<()> {
+        let k = RegKey::create(HKEY_CURRENT_USER, RUN_KEY)?;
+        if on { k.set_string(RUN_VALUE, &format!("\"{}\" --background", lbf_win::process::current_exe().display())) } else { k.delete_value(RUN_VALUE) }
     }
 
     fn tray_menu(&mut self, w: Win) {
         let check = |b: bool, s: String| if b { format!("✓ {s}") } else { s };
-        let l = self.common.language.clone().unwrap_or_default();
+        let l = cfg::load::<CommonSettings>(&self.paths.common_file).language.unwrap_or_default();
         let items = [
             Some((MENU_SHOW, tr("menu-show"))),
             Some((MENU_AUTOSTART, check(Self::autostart_enabled(), tr("menu-autostart")))),
@@ -546,15 +679,24 @@ impl App {
         let refs: Vec<tray::MenuItem> = items.iter().map(|i| i.as_ref().map(|(id, s)| (*id, s.as_str()))).collect();
         match tray::popup_menu(w.hwnd, &refs) {
             Some(MENU_SHOW) => self.show(w),
-            Some(MENU_AUTOSTART) => Self::set_autostart(!Self::autostart_enabled()),
+            Some(MENU_AUTOSTART) => {
+                if let Err(e) = Self::set_autostart(!Self::autostart_enabled()) {
+                    dialogs::message(None, &tr_args("not-saved", &[("error", Arg::from(e.message()))]), &tr("app-title"), Icon::Warning);
+                }
+            }
             Some(id @ (MENU_LANG_SYS | MENU_LANG_EN | MENU_LANG_FA)) => {
-                self.common.language = match id {
+                let language = match id {
                     MENU_LANG_EN => Some("en".into()),
                     MENU_LANG_FA => Some("fa".into()),
                     _ => None,
                 };
-                let _ = cfg::save(&self.paths.common_file, &self.common);
-                dialogs::message(None, &tr("restart-to-apply"), &tr("app-title"), Icon::Info);
+                match change_common(&self.paths.common_file, |c| c.language = language) {
+                    Ok(()) => {
+                        lbf_core::broadcast::settings_changed();
+                        dialogs::message(None, &tr("restart-to-apply"), &tr("app-title"), Icon::Info);
+                    }
+                    Err(e) => dialogs::message(None, &tr_args("not-saved", &[("error", Arg::from(e.to_string()))]), &tr("app-title"), Icon::Warning),
+                }
             }
             Some(MENU_ABOUT) => {
                 let text = tr_args("about-text", &[("name", Arg::from(TOOL.name)), ("version", Arg::from(TOOL.version))]);
@@ -584,14 +726,15 @@ impl Handler for App {
         title.set_font_kind(w.dpi(), FontKind::Bold);
         let cals =
             ["cal-jalali", "cal-gregorian", "cal-islamic"].iter().enumerate().map(|(i, k)| Ctl::checkbox(w, ID_CAL_BASE + i as u16, &tr(k), false)).collect();
-        let note = Ctl::label(w, ID_NOTE, &tr("holiday-note"));
+        // Two lines: not `Ctl::label`, which has only one.
+        let note = Ctl::raw(w, "STATIC", &tr("holiday-note"), 0x80 /*SS_NOPREFIX*/, 0, ID_NOTE);
         note.set_color(Some(TextColor::Muted));
-        // Arrow glyphs point in reading direction (mirrored automatically in RTL).
+        // Windows mirrors these two signs in right-to-left texts, so they point in reading direction there, too.
         self.ui = Some(Ui {
             time,
             dates: [d1, d2, d3],
-            prev: Ctl::button(w, ID_PREV, if lbf_i18n::is_rtl() { "›" } else { "‹" }),
-            next: Ctl::button(w, ID_NEXT, if lbf_i18n::is_rtl() { "‹" } else { "›" }),
+            prev: Ctl::button(w, ID_PREV, "‹"),
+            next: Ctl::button(w, ID_NEXT, "›"),
             title,
             today: Ctl::button(w, ID_TODAY, &tr("today")),
             cals,
@@ -693,11 +836,12 @@ impl Handler for App {
             let list_h = (client.h - f.y - lh - f.gap - f.s(14)).max(f.s(60));
             f.place(&t.alarms.ctl(), full, list_h);
             f.newline();
-            let aw = full - bw3 / 2 * 3 - f.gap * 3;
+            let buttons = [&t.al_add, &t.al_toggle, &t.al_del].map(|b| (b, b.preferred_width() + f.s(18)));
+            let aw = full - buttons.iter().map(|b| b.1 + f.gap).sum::<i32>();
             f.place_edit(&t.al_input, aw);
-            f.place(&t.al_add, bw3 / 2, lh);
-            f.place(&t.al_toggle, bw3 / 2, lh);
-            f.place(&t.al_del, bw3 / 2, lh);
+            for (b, bw) in buttons {
+                f.place(b, bw, lh);
+            }
             self.grid = Rect::default();
             return;
         }
@@ -728,19 +872,32 @@ impl Handler for App {
     }
 
     fn on_command(&mut self, w: Win, id: u16, _code: u16) {
+        // Enter means the box it was pressed in, or the button that has the focus.
+        let id = if id == 1 {
+            // SAFETY: plain query.
+            let focus = Ctl(unsafe { GetFocus() }).id();
+            match focus {
+                ID_AL_INPUT => ID_AL_ADD,
+                ID_T_INPUT => ID_T_START,
+                f => f,
+            }
+        } else {
+            id
+        };
         match id {
             ID_PREV => self.step_month(-1),
             ID_NEXT => self.step_month(1),
             ID_TODAY => self.reset_view(),
             ID_COPY => {
                 let text = format_date(self.primary(), self.selected);
-                lbf_win::clipboard::set_text(Some(w.hwnd), &text);
-                self.ui().copy.set_text(&tr("copied"));
+                let done = lbf_win::clipboard::set_text(Some(w.hwnd), &text);
+                self.show_copied(Some(done));
             }
             id if (ID_CAL_BASE..ID_CAL_BASE + 3).contains(&id) => {
                 self.settings.primary = [Primary::Jalali, Primary::Gregorian, Primary::Islamic][(id - ID_CAL_BASE) as usize];
-                let _ = cfg::save(&self.paths.settings_file(), &self.settings);
-                self.reset_view();
+                self.save(&self.ui().note);
+                // The same day in the other calendar.
+                self.go_to(self.selected);
                 self.update_tray(w);
             }
             2 => self.hide(w), // Escape
@@ -749,38 +906,38 @@ impl Handler for App {
                 self.apply_view(w);
                 self.sync_tick(w);
             }
-            ID_T_START | ID_T_POMO | 1 if self.tab == View::Timers || id != 1 => {
+            ID_T_START | ID_T_POMO => {
+                let text = self.ui().t.input.text();
+                let typed = timers::parse_duration(&text);
+                self.head(&self.ui().t.h_timer, "timer", false);
                 if id == ID_T_POMO {
                     self.ui().t.input.set_text("25");
-                    self.countdown.set(Duration::from_secs(25 * 60));
-                    self.countdown.start();
-                } else if self.countdown.running() {
-                    self.countdown.pause();
-                } else {
-                    let text = self.ui().t.input.text();
-                    if let Some(d) = timers::parse_duration(&text) {
-                        if d != self.countdown.total || self.countdown.remaining().is_zero() {
-                            self.countdown.set(d);
-                        }
-                        self.settings.last_timer = text;
-                        let _ = cfg::save(&self.paths.settings_file(), &self.settings);
-                        self.countdown.start();
+                    self.start_countdown(Duration::from_secs(25 * 60));
+                } else if self.countdown.running() && (typed.is_none() || typed == Some(self.countdown.total)) {
+                    self.countdown.pause(timers::ticks());
+                } else if let Some(d) = typed {
+                    self.settings.last_timer = text;
+                    if d != self.countdown.total || self.countdown.remaining(timers::ticks()).is_zero() {
+                        self.start_countdown(d);
+                    } else {
+                        self.countdown.start(timers::ticks());
                     }
+                } else {
+                    self.head(&self.ui().t.h_timer, "bad-timer", true);
+                    return;
                 }
-                self.update_timer_labels();
-                self.sync_tick(w);
+                self.timers_changed(w);
                 return;
             }
             ID_T_RESET => {
                 self.countdown.reset();
-                self.update_timer_labels();
-                self.sync_tick(w);
+                self.timers_changed(w);
                 return;
             }
             ID_SW_START | ID_SW_LAP | ID_SW_RESET => {
                 match id {
-                    ID_SW_START => self.stopwatch.toggle(),
-                    ID_SW_LAP => self.stopwatch.lap(),
+                    ID_SW_START => self.stopwatch.toggle(timers::ticks()),
+                    ID_SW_LAP => self.stopwatch.lap(timers::ticks()),
                     _ => self.stopwatch.reset(),
                 }
                 self.update_timer_labels();
@@ -788,25 +945,32 @@ impl Handler for App {
                 return;
             }
             ID_AL_ADD => {
-                let text = self.ui().t.al_input.text();
-                if let Some(a) = timers::parse_alarm(&text) {
+                let a = timers::parse_alarm(&self.ui().t.al_input.text());
+                self.head(&self.ui().t.h_al, if a.is_some() { "alarms" } else { "bad-alarm" }, a.is_none());
+                if let Some(a) = a {
                     self.settings.alarms.push(a);
                     self.settings.alarms.sort_by_key(|a| (a.hour, a.minute));
-                    let _ = cfg::save(&self.paths.settings_file(), &self.settings);
                     self.ui().t.al_input.set_text("");
-                    self.fill_alarms();
+                    self.alarms_changed(w);
                 }
                 return;
             }
             ID_AL_DEL | ID_AL_TOGGLE => {
-                if let Some(i) = self.ui().t.alarms.selected().first().map(|i| *i as usize).filter(|i| *i < self.settings.alarms.len()) {
+                self.head(&self.ui().t.h_al, "alarms", false);
+                let rows = self.ui().t.alarms.selected();
+                // From the end, so that the numbers of the others stay right.
+                for i in rows.iter().rev().map(|i| *i as usize).filter(|i| *i < self.settings.alarms.len()).collect::<Vec<_>>() {
                     if id == ID_AL_DEL {
                         self.settings.alarms.remove(i);
                     } else {
                         self.settings.alarms[i].enabled = !self.settings.alarms[i].enabled;
                     }
-                    let _ = cfg::save(&self.paths.settings_file(), &self.settings);
-                    self.fill_alarms();
+                }
+                self.alarms_changed(w);
+                if id == ID_AL_TOGGLE
+                    && let [r] = rows[..]
+                {
+                    self.ui().t.alarms.select_only(r);
                 }
                 return;
             }
@@ -816,7 +980,7 @@ impl Handler for App {
         w.invalidate();
     }
 
-    fn on_message(&mut self, w: Win, msg: u32, _wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    fn on_message(&mut self, w: Win, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -837,12 +1001,17 @@ impl Handler for App {
                 }
                 Some(LRESULT(0))
             }
-            WM_MOUSEWHEEL => {
-                let delta = ((_wparam.0 >> 16) & 0xFFFF) as i16;
+            WM_MOUSEWHEEL if self.tab == View::Calendar => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
                 self.step_month(if delta > 0 { -1 } else { 1 });
                 self.update_labels();
                 w.invalidate();
                 Some(LRESULT(0))
+            }
+            WM_TIMECHANGE | WM_POWERBROADCAST => {
+                self.check_clock(w);
+                self.check_countdown(w);
+                None
             }
             _ => None,
         }
@@ -850,29 +1019,24 @@ impl Handler for App {
 
     fn on_timer(&mut self, w: Win, id: usize) {
         match id {
-            TIMER_SECOND => self.update_labels(),
-            TIMER_TICK => {
-                if self.countdown.finished() {
-                    self.ring(&tr("timer-done"), &num(timers::fmt_hms(self.countdown.total, false)));
-                    self.update_tray(w);
+            TIMER_SECOND => {
+                self.update_labels();
+                if self.copied_at.is_some_and(|t| t.elapsed() > Duration::from_millis(1500)) {
+                    self.show_copied(None);
                 }
+                self.next_second(w);
+            }
+            TIMER_TICK => {
+                self.check_countdown(w);
                 self.update_timer_labels();
                 if let Some(t) = &self.tray
                     && self.countdown.running()
                 {
-                    t.update(None, Some(&format!("⏱ {}", num(timers::fmt_hms(self.countdown.remaining(), false)))));
+                    t.update(None, Some(&self.tip()));
                 }
                 self.sync_tick(w);
             }
-            TIMER_MINUTE => {
-                self.check_alarms();
-                let t = cal::today_jdn();
-                if t != self.today {
-                    self.today = t;
-                    self.update_tray(w);
-                    w.invalidate();
-                }
-            }
+            TIMER_EVENT => self.check_clock(w),
             _ => {}
         }
     }
@@ -880,17 +1044,21 @@ impl Handler for App {
     fn on_app(&mut self, w: Win, msg: u32, _wparam: WPARAM, lparam: LPARAM) {
         if msg == MSG_INIT {
             self.update_tray(w);
-            w.set_timer(TIMER_MINUTE, 30_000);
+            self.check_clock(w);
+            self.check_countdown(w);
+            self.sync_tick(w);
         } else if msg == MSG_TRAY {
             match (lparam.0 & 0xFFFF) as u32 {
-                0x0400 | 0x0401 | 0x0202 => {
+                // For one click Windows sends both the mouse message and NIN_SELECT or WM_CONTEXTMENU: only the latter count.
+                0x0400 | 0x0401 => {
                     if w.is_visible() {
                         self.hide(w)
-                    } else {
+                    } else if self.hidden_at.take().is_none_or(|t| t.elapsed() > Duration::from_millis(400)) {
                         self.show(w)
                     }
+                    // Otherwise this very click has just closed the flyout by taking the focus away.
                 }
-                0x007B | 0x0205 => self.tray_menu(w),
+                0x007B => self.tray_menu(w),
                 _ => {}
             }
         } else if msg == self.taskbar_created {
@@ -904,7 +1072,8 @@ impl Handler for App {
     }
 
     fn on_activate(&mut self, w: Win, active: bool) {
-        if !active && w.is_visible() {
+        if !active && w.is_visible() && !window::no_activate() {
+            self.hidden_at = Some(Instant::now());
             self.hide(w);
         }
     }
@@ -921,5 +1090,71 @@ impl Handler for App {
             self.hide(w);
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn holidays() {
+        let red = |y, m, d| is_red(Calendar::Jalali, cal::jalali_to_jdn(Date::new(y, m, d)));
+        // None of these is a Friday. The last day of 1403 (a leap year) is a holiday, too.
+        assert!(red(1405, 1, 1) && red(1405, 1, 12) && red(1404, 3, 14) && red(1405, 11, 22) && red(1403, 12, 29) && red(1403, 12, 30));
+        assert!(!red(1405, 10, 10) && !red(1405, 1, 5) && !red(1405, 12, 26));
+        // 1 January 2027 is a Friday.
+        assert!(red(1405, 10, 11) && !is_red(Calendar::Gregorian, cal::gregorian_to_jdn(Date::new(2027, 1, 1))));
+    }
+
+    /// First days of Solar Hijri years as they were or will be in Iran, with the lengths of the years in between.
+    #[test]
+    fn solar_hijri_years() {
+        for (y, g) in [
+            (1357, (1978, 21)),
+            (1375, (1996, 20)),
+            (1376, (1997, 21)),
+            (1399, (2020, 20)),
+            (1400, (2021, 21)),
+            (1403, (2024, 20)),
+            (1404, (2025, 21)),
+            (1408, (2029, 20)),
+            (1409, (2030, 21)),
+        ] {
+            assert_eq!(cal::from_jdn(Calendar::Gregorian, cal::jalali_to_jdn(Date::new(y, 1, 1))), Date::new(g.0, 3, g.1), "{y}");
+        }
+        // The usual four years, and five after 1370, 1403 and 1436.
+        let leap: Vec<i64> = (1370..1445).filter(|y| cal::is_jalali_leap(*y)).collect();
+        assert_eq!(leap, [1370, 1375, 1379, 1383, 1387, 1391, 1395, 1399, 1403, 1408, 1412, 1416, 1420, 1424, 1428, 1432, 1436, 1441]);
+        assert_eq!([1403, 1404, 1407, 1408].map(|y| cal::month_len(Calendar::Jalali, y, 12)), [30, 29, 29, 30]);
+    }
+
+    #[test]
+    fn months_stay_in_the_range_of_the_conversions() {
+        for p in CALENDARS {
+            for delta in [-1, 1] {
+                let d = cal::from_jdn(p, cal::gregorian_to_jdn(Date::new(2027, 1, 1)));
+                let (mut v, mut n) = ((d.year, d.month), 0);
+                while let Some(next) = step(p, v, delta) {
+                    let len = cal::month_len(p, next.0, next.1);
+                    assert!((28..=31).contains(&len), "{p:?} {next:?} {len}");
+                    v = next;
+                    n += 1;
+                }
+                assert!((2_000..25_000).contains(&n), "{p:?} {n}");
+            }
+        }
+        assert_eq!(step(Calendar::Jalali, (1405, 12), 1), Some((1406, 1)));
+        assert_eq!(step(Calendar::Jalali, (1405, 1), -1), Some((1404, 12)));
+    }
+
+    #[test]
+    fn shared_settings_of_other_tools_are_kept() {
+        let dir = std::env::temp_dir().join(format!("lbf-clock-common-{}", std::process::id()));
+        let file = dir.join("common.toml");
+        cfg::save(&file, &CommonSettings { language: None, theme: lbf_core::ThemePref::Dark }).unwrap();
+        change_common(&file, |c| c.language = Some("fa".into())).unwrap();
+        assert_eq!(cfg::load::<CommonSettings>(&file), CommonSettings { language: Some("fa".into()), theme: lbf_core::ThemePref::Dark });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
